@@ -1,0 +1,11 @@
+node_modules/
+dist/
+dist-electron/
+dist-electron-preload/
+.vite/
+*.log
+data/
+playwright-report/
+test-results/
+electron-*.png
+baidu-*.png
