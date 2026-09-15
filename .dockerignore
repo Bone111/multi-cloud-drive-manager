@@ -1,0 +1,34 @@
+# Docker 构建上下文过滤（Docker 只读「上下文根目录」下的 .dockerignore，
+# 而本项目的上下文根是仓库根目录，因此本文件必须放在根目录。）
+#
+# 注意：dist/ 与 dist-server/ 必须保留 —— Dockerfile 直接 COPY 它们，
+# 镜像内部不装 vite / esbuild。请先 npm run build 再 docker build。
+
+node_modules
+.git
+.gitignore
+.workbuddy
+
+# 内部工作目录 / 一次性探针
+tmp-*
+ui-shots
+deliverables
+_qa_*
+
+# 构建产物中与本镜像无关的部分
+dist-electron
+dist-electron-preload
+
+# 开发期文件，镜像运行时不需要
+tests
+docs
+scripts
+playwright-report
+test-results
+*.log
+*.tsbuildinfo
+vitest.json
+results.json
+.server.pid
+README.md
+LICENSE

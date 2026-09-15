@@ -7,14 +7,22 @@
   "scripts": {
     "dev": "set VITE_DEV_SERVER_URL=http://127.0.0.1:5173&& concurrently -k \"vite --host 127.0.0.1\" \"wait-on http://127.0.0.1:5173 && electron .\"",
     "build": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.electron.json && tsc -p tsconfig.preload.json && vite build",
+    "build:server": "tsc -p tsconfig.server.json",
+    "build:web": "npm run build:server && tsc -p tsconfig.json --noEmit && vite build",
+    "dev:server": "tsx watch server/index.ts",
+    "start:server": "node dist-server/server/index.js",
     "start": "electron .",
     "test": "vitest run",
     "preview": "vite preview"
   },
   "dependencies": {
+    "@fastify/multipart": "^9.0.1",
+    "@fastify/static": "^8.0.3",
+    "@fastify/websocket": "^11.0.1",
     "@vitejs/plugin-react": "^4.3.4",
     "concurrently": "^9.1.2",
     "electron": "^36.3.1",
+    "fastify": "^5.2.1",
     "lucide-react": "^0.468.0",
     "playwright-core": "^1.52.0",
     "qrcode": "^1.5.4",
@@ -22,13 +30,16 @@
     "react-dom": "^18.3.1",
     "vite": "^6.0.7",
     "vitest": "^2.1.8",
-    "wait-on": "^8.0.1"
+    "wait-on": "^8.0.1",
+    "ws": "^8.18.0"
   },
   "devDependencies": {
     "@types/node": "^22.10.5",
     "@types/qrcode": "^1.5.6",
     "@types/react": "^18.3.18",
     "@types/react-dom": "^18.3.5",
+    "@types/ws": "^8.5.13",
+    "tsx": "^4.19.2",
     "typescript": "^5.7.2"
   }
 }

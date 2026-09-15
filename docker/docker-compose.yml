@@ -1,0 +1,39 @@
+name: cloudbridge
+
+services:
+  cloudbridge:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    image: cloudbridge:latest
+    container_name: cloudbridge
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      PORT: "8080"
+      HOST: "0.0.0.0"
+      DATA_DIR: /data
+      DIST_DIR: /app/dist
+      # REQUIRED — see docker/entrypoint.sh. Rotate by restarting with a new key.
+      CLOUDBRIDGE_SESSION_KEY: "${CLOUDBRIDGE_SESSION_KEY:?set CLOUDBRIDGE_SESSION_KEY in .env}"
+      CHROMIUM_NO_SANDBOX: "1"
+    volumes:
+      # Named volume keeps sessions/config/tasks/xgj across container rebuilds.
+      - cloudbridge_data:/data
+    deploy:
+      resources:
+        limits:
+          cpus: "2"
+          memory: 2g
+        reservations:
+          memory: 1.5g
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/healthz').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+volumes:
+  cloudbridge_data:

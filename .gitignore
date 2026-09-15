@@ -2,9 +2,33 @@ node_modules/
 dist/
 dist-electron/
 dist-electron-preload/
+dist-server/
 .vite/
+*.tsbuildinfo
+
+# 日志与一次性调试产物
 *.log
+_qa_*
+.*.txt
+tmp-*.txt
+
+# 本地运行数据（含会话、任务、分享记录）
 data/
+docker/.env
+.env
+
+# 内部工作目录，不进仓库
+.workbuddy/
+tmp-ui/
+tmp-xgj/
+tmp-logos/
+ui-shots/
+deliverables/
+vitest.json
+results.json
+.server.pid
+
+# 测试产物
 playwright-report/
 test-results/
 electron-*.png

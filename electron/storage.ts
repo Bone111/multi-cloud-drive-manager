@@ -4,7 +4,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } fr
 import { join } from "node:path";
 import type { AppState } from "./types.js";
 
-const initialState: AppState = { accounts: [], files: [], shareQueue: [], tasks: [], shareResults: [] };
+const initialState: AppState = { accounts: [], files: [], shareQueue: [], transferQueue: [], tasks: [], shareResults: [] };
 
 export class LocalStore {
   private readonly statePath: string;
@@ -84,6 +84,7 @@ export class LocalStore {
     if (!existsSync(this.statePath)) return initialState;
     try {
       const saved = { ...initialState, ...JSON.parse(readFileSync(this.statePath, "utf8")) } as AppState;
+      if (!Array.isArray(saved.transferQueue)) saved.transferQueue = [];
       // Remove the old UI demo data. Real accounts never use the demo- prefix.
       const accounts = saved.accounts.filter((account) => !account.id.startsWith("demo-"));
       const demoIds = new Set(saved.accounts.filter((account) => account.id.startsWith("demo-")).map((account) => account.id));
@@ -92,6 +93,7 @@ export class LocalStore {
         accounts,
         files: saved.files.filter((file) => !demoIds.has(file.accountId)),
         shareQueue: saved.shareQueue.filter((file) => !demoIds.has(file.accountId)),
+        transferQueue: saved.transferQueue.filter((file) => !demoIds.has(file.accountId)),
       };
       if (demoIds.size) writeFileSync(this.statePath, JSON.stringify(state, null, 2), { mode: 0o600 });
       return state;
