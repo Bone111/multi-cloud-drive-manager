@@ -153,12 +153,19 @@ docker run -d --name cloudbridge --restart unless-stopped \
 `/data` 里落地这些内容，`docker compose down` 不会删，`down -v` 才会：
 
 ```text
-/data/state.json      账号、任务、分享记录、闲管家配置
-/data/sessions.json   登录会话（AES-256-GCM 加密）
-/data/logs/           运行日志
-/data/spool/          上传暂存（未走到 /api/upload/paths 的会由启动清扫按 6 小时回收）
-/data/xgj/            闲管家同步数据
+/data/state.json          账号、任务、分享记录、闲管家配置
+/data/sessions.json       登录会话（AES-256-GCM 加密）
+/data/aliyun-device-id    阿里云盘「设备身份」（一个 UUID，别删）
+/data/logs/               运行日志
+/data/spool/              上传暂存（未走到 /api/upload/paths 的会由启动清扫按 6 小时回收）
+/data/xgj/                闲管家同步数据
 ```
+
+> `/data/aliyun-device-id` 是阿里云盘认「这台机器」的唯一依据（官方网页把设备身份存在
+> `localStorage.cna` 里，请求头 `x-device-id` 与它逐字相等）。云桥每次恢复网页登录态都会把
+> 这个固定值写进去，所以**不管容器重启多少次都只占一个登录设备名额**（阿里非会员上限 10 台，
+> 满了之后「我的分享」会因为官方网页被顶到「登录设备超限」页而永远读不到）。
+> 删掉它不会坏，但下一个名额会被重新占用；想换一台设备身份就删掉它再重启。
 
 备份：`docker run --rm -v cloudbridge_data:/d -v "$PWD:/b" alpine tar czf /b/cloudbridge-$(date +%F).tar.gz -C /d .`
 

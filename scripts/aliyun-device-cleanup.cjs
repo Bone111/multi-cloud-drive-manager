@@ -13,10 +13,16 @@
  *   docker exec cloudbridge node /tmp/aliyun-device-cleanup.cjs logout --match "Chrome浏览器"          # 预演
  *   docker exec cloudbridge node /tmp/aliyun-device-cleanup.cjs logout --match "Chrome浏览器" --apply  # 真退
  *
+ *   # 同名设备一大堆、想留一台（正在用的那台）时：保留 loginTime 最新的 N 台，其余退出
+ *   docker exec cloudbridge node /tmp/aliyun-device-cleanup.cjs logout --match "Chrome浏览器" --keep-newest 1 --apply
+ *   # 精确保留指定 deviceId（推荐：正在用的那台一眼可辨）
+ *   docker exec cloudbridge node /tmp/aliyun-device-cleanup.cjs logout --match "Chrome浏览器" --keep-id 0f1e2d3c-… --apply
+ *
  * 安全约束（写死，别改）：
  *   - 默认**预演**，只有显式 `--apply` 才真的退出设备；
  *   - `--match` 是**严格相等**匹配 deviceName，不接受模糊/正则，避免误伤；
- *   - 退出前会打印"将要退出 / 将保留"两份清单，保留里出现预期外设备就中止。
+ *   - 退出前会打印"将要退出 / 将保留"两份清单，保留里出现预期外设备就中止；
+ *   - `--keep-newest N` 只缩小 `--match` 命中的集合（永不越过它去动别的设备名）。
  *
  * 实现要点（踩过的坑）：
  *   - 设备列表：`POST api.aliyundrive.com/users/v1/users/device_list`（Bearer 令牌，body `{}`）。
@@ -93,6 +99,17 @@ async function main() {
   const apply = rest.includes("--apply");
   const matchIndex = rest.indexOf("--match");
   const match = matchIndex >= 0 ? rest[matchIndex + 1] : null;
+  const keepIndex = rest.indexOf("--keep-newest");
+  const keepNewest = keepIndex >= 0 ? Number(rest[keepIndex + 1]) : 0;
+  if (keepIndex >= 0 && (!Number.isInteger(keepNewest) || keepNewest < 0)) {
+    throw new Error("--keep-newest 需要非负整数，例如 --keep-newest 1");
+  }
+  // ⚠️ `loginTime` 是**最后活跃时间**，不是创建时间（2026-09-19 实测：同一 deviceId
+  // 的 loginTime 会随使用被刷新）—— 所以"保留最新的"只是启发式，要精确保留正在用的那台
+  // 请用 `--keep-id <deviceId>`（可重复）。
+  const keepIds = new Set(
+    rest.flatMap((value, i) => (value === "--keep-id" && rest[i + 1] ? [String(rest[i + 1])] : [])),
+  );
 
   const h = headers(aliyunSession().accessToken);
   const mine = await listDevices(h);
@@ -107,9 +124,18 @@ async function main() {
   if (mode !== "logout") throw new Error(`未知模式：${mode}（只支持 list / logout）`);
   if (!match) throw new Error("logout 必须给 --match \"<deviceName 严格相等>\"，避免误退设备");
 
-  const targets = mine.filter((d) => d.deviceName === match);
-  const keep = mine.filter((d) => d.deviceName !== match);
-  console.log(`匹配「${match}」：${targets.length} 台将退出，${keep.length} 台保留`);
+  const matched = mine.filter((d) => d.deviceName === match);
+  // `loginTime` 是 `YYYY-MM-DD HH:mm`，字符串比较即时间比较（别改成 Date 解析，格式一变就静默错排）。
+  const sortedMatched = [...matched].sort((a, b) => String(b.loginTime || "").localeCompare(String(a.loginTime || "")));
+  const spared = [
+    ...(keepNewest > 0 ? sortedMatched.slice(0, keepNewest) : []),
+    ...matched.filter((d) => keepIds.has(d.deviceId)),
+  ].filter((d, i, arr) => arr.indexOf(d) === i);
+  const sparedIds = new Set(spared.map((d) => d.deviceId));
+  const targets = matched.filter((d) => !sparedIds.has(d.deviceId));
+  const keep = mine.filter((d) => !targets.includes(d));
+  console.log(`匹配「${match}」：共 ${matched.length} 台；将退出 ${targets.length} 台，保留 ${keep.length} 台`);
+  if (spared.length) console.log("  额外保留（--keep-newest / --keep-id）：" + spared.map((d) => `${d.deviceName}/${d.loginTime}/${d.deviceId}`).join("、"));
   console.log("  将退出：" + (targets.map((d) => `${d.deviceName}/${d.loginTime}`).join("、") || "（无）"));
   console.log("  将保留：" + (keep.map((d) => `${d.deviceName}/${d.loginTime}`).join("、") || "（无）"));
   if (!targets.length) return;

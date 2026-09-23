@@ -21,6 +21,7 @@ import { cookieHeader, issuedCookieHeader, resolveHttpOnly, sessionCookieHeader,
 import { quarkDownloadIssuedCookies, quarkDownloadRequest, quarkDownloadSizeLimited } from "./quarkDownload.js";
 import { sourceDownloadFailureMessage, sourceDownloadMissingUrlMessage, sourceDownloadNeedsSessionCookie, sourceDownloadReferer, sourceDownloadUrlFrom, sourceDownloadUserAgents } from "./sourceDownload.js";
 import { sessionBelongsToAccountKey, sessionBelongsToProvider } from "./sessionOwnership.js";
+import { ALIYUN_DEVICE_STORAGE_KEY, ensureAliyunDeviceId, parseAliyunDeviceId } from "./aliyunDevice.js";
 import { baiduBrowserUserAgent, baiduCommit, baiduCopy, baiduDelete, baiduMkdir, baiduPrecreate, baiduQuota, baiduRequireLogin, baiduShareCancel, baiduShareCreate, baiduShareList, baiduUinfo, baiduUploadPart, baiduWebDownloadUrl, forgetBaiduBdstoken, type BaiduContext, type BaiduMutationResult } from "./baiduWeb.js";
 import { extractYun139Credential, forgetYun139Caches, looksLikeYun139Authorization, parseYun139Authorization, yun139CancelShare, yun139Copy, yun139CreateShare, yun139DownloadUrl, yun139ExchangeTokenFromSeeds, yun139List, yun139ListShares, yun139Mkdir, yun139Move, yun139NormalizeParentId, yun139Probe, yun139QuotaDetail, yun139Rename, yun139ResolveFolderId, yun139RootFolderId, yun139Trash, yun139UploadFile, type Yun139Context, type Yun139Item } from "./yun139Web.js";
 
@@ -280,14 +281,20 @@ const deviceLimitPattern = /超出最多允许同时登录的设备数|登录设
 /**
  * 四家共用的设备上限提示：说清「哪一家 + 去哪退 + 退哪些」。
  *
- * 阿里非会员上限 10 台，而**其中好几条是本应用自己留下的**「Electron浏览器 Windows网页版」
- * （浏览器用非持久档案，每启动一次在阿里眼里就算一台新设备）—— 所以要专门点名清掉它们，
- * 否则用户退了手机也会被自己占的名额再顶满。
+ * 阿里非会员上限 10 台，而**其中好几条是本应用自己历次留下的**：设备身份就是网页
+ * `localStorage.cna`，浏览器档案每重建一次（容器重启 / 自愈重启 / 清 storage）网页就会
+ * 生成一个新的 → 阿里那边多一台（2026-09-19 查明，见 `electron/aliyunDevice.ts`；
+ * 现在已由那个模块钉成固定值，不再增长）。
+ *
+ * ⚠️ 提示里点名设备名要跟着**实测**走：用户拿到的清单里它们长得一模一样（同一份 UA +
+ * 系统），只有 deviceName 分得出来。早期桌面端留下的是「Electron浏览器 Windows网页版」，
+ * 2026-09-19 实测账号里已经是「Chrome浏览器 Windows网页版」—— 写错名字用户一台都对不上。
  */
 function deviceLimitMessage(providerId: ProviderId): string {
   const name = providers[providerId].name;
-  const cap = providerId === "aliyun" ? "（10 台）" : "";
-  return `${name}登录设备数已达上限${cap}，请先在${name}「设置 → 设备管理 / 登录设备」里退出不再使用的设备（重点是旧的「Electron浏览器 Windows网页版」），再回来重试`;
+  if (providerId !== "aliyun") return `${name}登录设备数已达上限，请先在${name}「设置 → 设备管理 / 登录设备」里退出不再使用的设备，再回来重试`;
+  return `${name}登录设备数已达上限（10 台），请先在${name}「设置 → 设备管理 / 登录设备」里退出不再使用的旧设备`
+    + `（云桥开过的网页窗口显示为「Chrome浏览器 Windows网页版」，退掉这些最有用；手机/平板那台要留着），再回来重试`;
 }
 
 /**
@@ -1521,8 +1528,37 @@ function aliyunWindowGone(): boolean {
   return !loginWindow || loginWindow.isDestroyed();
 }
 
-/** 把 accessToken 包成官方网页认的那个 localStorage 结构（字段名与网页自己写的一致）。 */
-function aliyunWebTokenScript(session: StoredSession): string {
+/**
+ * 设备 id 落在这个文件里。**必须落在数据卷上**，否则容器一重建就换个新身份、
+ * 阿里那边又多一台设备 —— 那就白修了。
+ *
+ * ⚠️ 不能直接用 `app.getPath("userData")`：pwWindow 那个 facade 只读
+ * `CLOUDBRIDGE_DATA_DIR`，而 compose 设的是 `DATA_DIR=/data`，于是它会解析到容器
+ * **可写层**的 `/root/.cloudbridge/data`（容器重建即丢）。这里按 `server/config.ts`
+ * 的同一套优先级取，保证两种形态都落在持久位置（桌面端没有这两个变量时回落到
+ * facade 的 userData，也就是 `~/.cloudbridge/data`）。
+ */
+function aliyunDeviceIdFile(): string {
+  const dir = process.env.CLOUDBRIDGE_DATA_DIR || process.env.DATA_DIR || app.getPath("userData");
+  return join(dir, "aliyun-device-id");
+}
+
+/** 本机（整机一个）的阿里设备 id；没有就生成并落盘。幂等，见 electron/aliyunDevice.ts。 */
+function aliyunDeviceId(): string {
+  return ensureAliyunDeviceId(aliyunDeviceIdFile());
+}
+
+/**
+ * 把 accessToken 包成官方网页认的那个 localStorage 结构（字段名与网页自己写的一致），
+ * **并把设备身份 `cna` 一起钉上**。
+ *
+ * 为什么要带 `cna`：它是阿里认「设备身份」的唯一依据（请求头 `x-device-id` 与它逐字相等，
+ * 2026-09-19 用 `scripts/aliyun-device-probe.cjs` 跑真浏览器 + 真令牌实测）。不钉的话，
+ * 浏览器档案每重建一次（容器重启 / `relaunchBrowser()` 自愈 / `clearProviderSession` 清 storage）
+ * 网页就自己生成一个新的 → 阿里那边多登记一台设备；攒满 10 台就把网页顶到 `/drive/exceed`，
+ * 「我的分享」永远读不到记录。详见 `electron/aliyunDevice.ts` 顶部的实测表格。
+ */
+function aliyunWebTokenScript(session: StoredSession, deviceId: string): string {
   const token = {
     token_type: "Bearer",
     access_token: String(session.accessToken || ""),
@@ -1530,7 +1566,26 @@ function aliyunWebTokenScript(session: StoredSession): string {
     expires_in: 7200,
     expire_time: new Date(Date.now() + 7200_000).toISOString(),
   };
-  return `(() => { try { localStorage.setItem("token", ${JSON.stringify(JSON.stringify(token))}); } catch (error) {} return String((localStorage.getItem("token") || "").length); })()`;
+  return `(() => { try { localStorage.setItem("token", ${JSON.stringify(JSON.stringify(token))}); localStorage.setItem(${JSON.stringify(ALIYUN_DEVICE_STORAGE_KEY)}, ${JSON.stringify(deviceId)}); } catch (error) {} return String((localStorage.getItem("token") || "").length); })()`;
+}
+
+/**
+ * 一次读回「令牌原文 + 设备 id」。
+ * 注入后的读回校验与"能不能直接接着用"的早返回判断都走它 —— 分成两句要多一个往返，
+ * 而这台弱 CPU 上每个往返都是实打实的耗时。
+ */
+function aliyunWebReadbackScript(): string {
+  return `(() => { let token = ""; let device = ""; try { token = localStorage.getItem("token") || ""; device = localStorage.getItem(${JSON.stringify(ALIYUN_DEVICE_STORAGE_KEY)}) || ""; } catch (error) {} return JSON.stringify({ token, device }); })()`;
+}
+
+/** 解析上面那句的返回值；页面还没就绪时按"什么都没有"处理。 */
+function parseAliyunWebReadback(raw: unknown): { token: string; deviceId: string | null } {
+  try {
+    const parsed = JSON.parse(String(raw || "")) as { token?: unknown; device?: unknown };
+    return { token: String(parsed.token || ""), deviceId: parseAliyunDeviceId(typeof parsed.device === "string" ? parsed.device : null) };
+  } catch {
+    return { token: "", deviceId: null };
+  }
 }
 
 function pagePathOf(window: BrowserWindow): string {
@@ -1550,17 +1605,24 @@ function parkedOnDeviceLimitPage(window: BrowserWindow): boolean {
   return /^\/drive\/exceed/i.test(pagePathOf(window));
 }
 
-/** 读回页面上的令牌，并解出它的 JWT 过期时间（判断能不能继续用）。 */
-async function readAliyunWebToken(window: BrowserWindow): Promise<{ present: boolean; expiresAt: number }> {
-  const raw = await window.webContents.executeJavaScript(`(localStorage.getItem("token") || "")`, true).catch(() => "") as string;
-  if (!raw) return { present: false, expiresAt: 0 };
+/**
+ * 读回页面上的网页登录态：令牌（含 JWT 过期时间）+ **设备 id**。
+ *
+ * 为什么要连设备 id 一起读：钉住设备身份靠的就是"页面上这个值等于我们落盘的那个"。
+ * 只看令牌还在就直接早返回的话，一个被清掉 `cna` 的页面会被当成"登录态良好"，
+ * 而它下一次导航就会让阿里登记一台新设备（正是本文件反复强调的那个名额泄漏）。
+ */
+async function readAliyunWebLogin(window: BrowserWindow): Promise<{ present: boolean; expiresAt: number; deviceId: string | null }> {
+  const raw = await window.webContents.executeJavaScript(aliyunWebReadbackScript(), true).catch(() => "") as string;
+  const { token: rawToken, deviceId } = parseAliyunWebReadback(raw);
+  if (!rawToken) return { present: false, expiresAt: 0, deviceId };
   try {
-    const token = JSON.parse(raw) as { access_token?: string };
+    const token = JSON.parse(rawToken) as { access_token?: string };
     const part = String(token.access_token || "").split(".")[1] || "";
     const claims = JSON.parse(Buffer.from(part.replace(/-/g, "+").replace(/_/g, "/"), "base64").toString("utf8")) as { exp?: number };
-    return { present: true, expiresAt: typeof claims.exp === "number" ? claims.exp * 1000 : 0 };
+    return { present: true, expiresAt: typeof claims.exp === "number" ? claims.exp * 1000 : 0, deviceId };
   } catch {
-    return { present: true, expiresAt: 0 };
+    return { present: true, expiresAt: 0, deviceId };
   }
 }
 
@@ -1601,9 +1663,13 @@ async function waitForAliyunPageSettled(window: BrowserWindow, timeoutMs = 4_000
   return false;
 }
 
-/** 写入令牌 + 隔 600ms 读回确认；被登录页清掉就重来一轮。返回是否真的留住了。 */
+/**
+ * 写入**令牌 + 设备 id**，隔 600ms 读回确认；被登录页清掉就重来一轮。
+ * 返回是否两样都真的留住了。
+ */
 async function injectAliyunWebToken(window: BrowserWindow, session: StoredSession): Promise<boolean> {
-  const script = aliyunWebTokenScript(session);
+  const deviceId = aliyunDeviceId();
+  const script = aliyunWebTokenScript(session, deviceId);
   for (let attempt = 1; attempt <= 3; attempt += 1) {
     const settledStartedAt = Date.now();
     const ready = await waitForAliyunPageSettled(window);
@@ -1617,9 +1683,12 @@ async function injectAliyunWebToken(window: BrowserWindow, session: StoredSessio
     const wrote = await window.webContents.executeJavaScript(script, true).catch(() => 0) as number;
     const wroteAt = Date.now();
     await new Promise((resolve) => setTimeout(resolve, 600));
-    const kept = await window.webContents.executeJavaScript(`(localStorage.getItem("token") || "").length`, true).catch(() => 0) as number;
-    loginLog("aliyun_web_token_injected", { attempt, wrote, kept, pagePath: pagePathOf(window), settleWaitMs: settledAt - settledStartedAt, writeMs: wroteAt - settledAt, readbackMs: Date.now() - wroteAt });
-    if (kept > 100) return true;
+    const raw = await window.webContents.executeJavaScript(aliyunWebReadbackScript(), true).catch(() => "") as string;
+    const kept = parseAliyunWebReadback(raw);
+    loginLog("aliyun_web_token_injected", { attempt, wrote, kept: kept.token.length, deviceId, deviceKept: kept.deviceId, pagePath: pagePathOf(window), settleWaitMs: settledAt - settledStartedAt, writeMs: wroteAt - settledAt, readbackMs: Date.now() - wroteAt });
+    // ⚠️ 两个条件缺一不可：令牌留住了、设备 id 却被网页换回它自己生成的那个，
+    // 下一次导航照样会在阿里那边多登记一台设备（名额就是这么被吃掉的）。
+    if (kept.token.length > 100 && kept.deviceId === deviceId) return true;
   }
   return false;
 }
@@ -1636,13 +1705,15 @@ async function ensureAliyunWebSession(session: StoredSession, options: { force?:
   const window = loginWindow && !loginWindow.isDestroyed() ? loginWindow : null;
   if (!window) return;
   if (!options.force) {
-    const current = await readAliyunWebToken(window);
-    // ⚠️ 两个早返回条件缺一不可：
+    const current = await readAliyunWebLogin(window);
+    // ⚠️ 三个早返回条件缺一不可：
     //   1. 令牌还在且没快过期（省掉一次刷新 + 导航）；
     //   2. **窗口没有停在「设备超限」拦截页上** —— 那张页是上次导航的快照，用户退掉旧设备后
     //      它就过时了，而页面不会自己重载。少了这一条，用户退完设备回来重试仍然被判"超限"
-    //      （2026-09-14 实测：退掉 8 台后依旧报"已登录设备 10"，200ms 返回，永不恢复）。
-    if (current.present && current.expiresAt > Date.now() + 300_000 && !parkedOnDeviceLimitPage(window)) return;
+    //      （2026-09-14 实测：退掉 8 台后依旧报"已登录设备 10"，200ms 返回，永不恢复）；
+    //   3. **页面上的设备 id 就是我们落盘的那个** —— 少了这一条，一个被清掉 `cna` 的页面
+    //      会被当成"登录态良好"，下一次导航就让阿里多登记一台设备（名额泄漏）。
+    if (current.present && current.expiresAt > Date.now() + 300_000 && current.deviceId === aliyunDeviceId() && !parkedOnDeviceLimitPage(window)) return;
   }
   // 网页要的是**新鲜**的访问令牌，先刷新一次；刷新令牌本身被作废才是真的需要重新登录。
   if (session.refreshToken && !(await refreshAliyunSessionToken(session))) {
