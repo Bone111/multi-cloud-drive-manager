@@ -26,6 +26,14 @@ contextBridge.exposeInMainWorld("cloudBridge", {
     ipcRenderer.on("account:login-status", listener);
     return () => ipcRenderer.removeListener("account:login-status", listener);
   },
+  // App.tsx subscribes to this unconditionally on mount. Electron shows the QR in a
+  // dedicated login window (no account:login-qr IPC is emitted), so this is a no-op
+  // subscription that keeps the renderer from crashing when the method is missing.
+  onLoginQr: (callback: (qr: { providerId: string; image: string }) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, qr: { providerId: string; image: string }) => callback(qr);
+    ipcRenderer.on("account:login-qr", listener);
+    return () => ipcRenderer.removeListener("account:login-qr", listener);
+  },
   listFiles: (providerId: string, parentId: string, accountId?: string, providerParentId?: string) => ipcRenderer.invoke("files:list", providerId, parentId, accountId, providerParentId),
   mutateFile: (providerId: string, operation: string, input: { path: string; newPath?: string; newName?: string; fileId?: string; driveId?: string; parentFileId?: string; targetDriveId?: string; targetPath?: string; fileIds?: string[]; paths?: string[]; newNames?: string[] }, accountId?: string) => ipcRenderer.invoke("files:mutate", providerId, operation, input, accountId),
   createShare: (providerId: string, input: { file: import("./types.js").RemoteItem; expireDays: number; isPublic: boolean; password?: string }, accountId: string) => ipcRenderer.invoke("share:create", providerId, input, accountId),

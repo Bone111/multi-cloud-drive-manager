@@ -204,7 +204,7 @@ app.whenReady().then(() => {
         const message = error instanceof Error ? error.message : "文件列表读取失败";
         sendStatus({ providerId, state: "error", message: `${providerNames[providerId]}已登录，但文件列表读取失败：${message}` });
       }
-    }, sendStatus);
+    }, sendStatus, (qr) => mainWindow?.webContents.send("account:login-qr", qr));
     sendStatus({ providerId, state: "waiting", message: `${providerNames[providerId]}二维码已打开，等待扫码确认` });
     return true;
   });

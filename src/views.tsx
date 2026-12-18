@@ -24,7 +24,7 @@ export type ViewId = "files" | "shares" | "transfers" | "myShares" | "tasks" | "
 export type LiveProgress = {
   taskId: string;
   planFileId: string;
-  phase: "preparing" | "hashing" | "uploading" | "committing" | "downloading";
+  phase: "planning" | "preparing" | "hashing" | "uploading" | "committing" | "downloading";
   filePercent: number;
   uploadedBytes: number;
   downloadedBytes: number;
@@ -33,9 +33,14 @@ export type LiveProgress = {
   targetAccountId: string;
   partIndex?: number;
   partCount?: number;
+  /** 解析目录阶段：扫描进度是未知总量的，用目录/文件计数给出反馈。 */
+  indeterminate?: boolean;
+  planDirs?: number;
+  planFiles?: number;
 };
 
 const PHASE_LABEL: Record<LiveProgress["phase"], string> = {
+  planning: "解析目录结构",
   preparing: "准备中",
   hashing: "本机校验",
   uploading: "上传到目标网盘",
@@ -946,7 +951,7 @@ export function MySharesView({
 /* ================================================================ 任务中心 */
 
 export function TaskView({
-  tasks, busy, activeTaskIds, liveProgress, setTaskPaused, clearTasks, onContinueTask, onDiscardTask, onPauseAll,
+  tasks, busy, activeTaskIds, liveProgress, setTaskPaused, clearTasks, onContinueTask, onDiscardTask, onPauseAll, onRemoveTask,
 }: {
   tasks: Task[];
   busy: boolean;
@@ -957,6 +962,7 @@ export function TaskView({
   onContinueTask: (task: Task) => Promise<void>;
   onDiscardTask: (task: Task) => Promise<void>;
   onPauseAll: () => Promise<void>;
+  onRemoveTask: (task: Task) => Promise<void>;
 }) {
   type Filter = "all" | "active" | "problem" | "done";
   const [filter, setFilter] = useState<Filter>("all");
@@ -1026,6 +1032,7 @@ export function TaskView({
             setTaskPaused={setTaskPaused}
             onContinueTask={onContinueTask}
             onDiscardTask={onDiscardTask}
+            onRemoveTask={onRemoveTask}
           />
         ))}
         {!tasks.length && (
@@ -1067,7 +1074,7 @@ function taskEndedLabel(status: TaskStatus): string {
 }
 
 function TaskCard({
-  task, active, live, expanded, onToggleExpand, hasOtherActive, setTaskPaused, onContinueTask, onDiscardTask,
+  task, active, live, expanded, onToggleExpand, hasOtherActive, setTaskPaused, onContinueTask, onDiscardTask, onRemoveTask,
 }: {
   task: Task;
   active: boolean;
@@ -1078,6 +1085,7 @@ function TaskCard({
   setTaskPaused: (taskId: string, pause: boolean) => Promise<void>;
   onContinueTask: (task: Task) => Promise<void>;
   onDiscardTask: (task: Task) => Promise<void>;
+  onRemoveTask: (task: Task) => Promise<void>;
 }) {
   const plan = task.plan || [];
   const info = planProgress(plan);
@@ -1120,13 +1128,16 @@ function TaskCard({
           <div className="live-strip-head">
             <span className="live-dot" />
             <strong>{PHASE_LABEL[live.phase]}</strong>
-            <span className="live-percent">{live.filePercent}%</span>
+            <span className="live-percent">{live.indeterminate ? "解析中" : `${live.filePercent}%`}</span>
             {live.phase === "downloading" || live.phase === "uploading"
               ? <span className="live-speed">{formatSpeed(live.bytesPerSecond)}</span>
               : null}
+            {live.phase === "planning"
+              ? <span className="live-speed">已扫描 {live.planDirs || 0} 个目录 · {live.planFiles || 0} 个文件</span>
+              : null}
             {live.partCount ? <span className="live-parts">分片 {live.partIndex}/{live.partCount}</span> : null}
           </div>
-          <ProgressBar value={live.filePercent} tone="busy" height={4} />
+          <ProgressBar value={live.indeterminate ? Math.min(95, 8 + (live.planDirs || 0) * 3) : live.filePercent} tone="busy" height={4} />
         </div>
       )}
 
@@ -1174,6 +1185,12 @@ function TaskCard({
           <Button variant="secondary" compact icon={<Play size={14} />} onClick={() => void setTaskPaused(task.id, false)}>继续</Button>
         ) : (
           <span className="task-ended">{taskEndedLabel(task.status)}</span>
+        )}
+        {!active && (
+          <Button
+            variant="ghost" compact icon={<Trash2 size={14} />} className="is-danger"
+            onClick={() => void onRemoveTask(task)} aria-label="删除任务记录"
+          >删除</Button>
         )}
       </div>
     </article>

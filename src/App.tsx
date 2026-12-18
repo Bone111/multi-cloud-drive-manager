@@ -41,6 +41,22 @@ const generatedSharePassword = () => {
   return Array.from(crypto.getRandomValues(new Uint32Array(4)), (value) => characters[value % characters.length]).join("");
 };
 
+/**
+ * 百度网页端 /api/create 拒绝名字里带 emoji 的目录（errno -7，目录根本建不出来）。
+ * 跨盘转存时用源网盘的名字在百度端建目录，源名字里的 emoji（如 🌟🌟🌟 前缀）会让
+ * 整批目录展开失败。这里在百度目标端把 emoji 和百度明确禁止的字符去掉，只改变
+ * 百度端新建目录的名字，源文件/其它网盘不受影响。清洗后再做存在性判断，避免
+ * 重复建目录，也保证已存在的目录能被找到。
+ */
+const sanitizeBaiduFolderName = (name: string): string => {
+  const cleaned = name
+    .replace(/[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}\u{200D}]/gu, "") // emoji / 符号 / 变体选择符
+    .replace(/[<>:"/\\|?*]/g, "") // 百度/文件系统非法字符
+    .replace(/\s+/g, " ")
+    .trim();
+  return cleaned || "未命名目录";
+};
+
 /** 侧栏导航项。图标 + 名称 + 计数，计数只在真的有内容时出现。 */
 function NavItem({
   icon, label, active, count, pulse = false, onClick,
@@ -741,9 +757,11 @@ function App() {
     throw new Error(`目标网盘未确认创建目录“${name}”`);
   };
 
-  const buildTransferPlan = async (sourceFiles: RemoteItem[], targets: Task["targets"]) => {
+  const buildTransferPlan = async (sourceFiles: RemoteItem[], targets: Task["targets"], onProgress?: (dirs: number, filesFound: number) => void) => {
     const files = new Map<string, TaskPlanFile>();
     let failures = 0;
+    let scannedDirs = 0;
+    const report = () => onProgress?.(scannedDirs, files.size);
     const visit = async (sourceFile: RemoteItem, target: Task["targets"][number], parentId: string, parentPath: string): Promise<void> => {
       const sourceAccount = accounts.find((account) => account.id === sourceFile.accountId && account.status === "connected");
       if (!sourceAccount) { failures += 1; return; }
@@ -759,11 +777,17 @@ function App() {
         }
         const destination = { accountId: target.accountId, providerId: target.providerId, parentId, parentPath };
         if (!entry.targets.some((item) => planTargetKey(item) === planTargetKey(destination))) entry.targets.push({ ...destination, status: "pending" });
+        report();
         return;
       }
+      scannedDirs += 1;
+      report();
       try {
-        const targetFolderId = await ensureTransferFolder(target, parentId, parentPath, sourceFile.name);
-        const targetFolderPath = `${parentPath === "/" ? "" : parentPath}/${sourceFile.name}`;
+        // 百度目标端：源目录名里的 emoji 会被 /api/create 拒绝（errno -7），先清洗。
+        // 只影响百度端新建目录的名字；源网盘读取仍用真实路径。
+        const targetName = target.providerId === "baidu" ? sanitizeBaiduFolderName(sourceFile.name) : sourceFile.name;
+        const targetFolderId = await ensureTransferFolder(target, parentId, parentPath, targetName);
+        const targetFolderPath = `${parentPath === "/" ? "" : parentPath}/${targetName}`;
         const children = await window.cloudBridge?.listFiles(sourceAccount.providerId, transferPath(sourceFile), sourceAccount.id, transferFileId(sourceFile));
         if (!children) throw new Error("源目录读取失败");
         for (const child of children) await visit(child, target, targetFolderId, targetFolderPath);
@@ -864,6 +888,7 @@ function App() {
     setActiveTaskIds((current) => current.includes(task.id) ? current : [...current, task.id]);
     let workingState: AppState = { ...queuedState, tasks: queuedState.tasks.map((item) => item.id === task.id ? { ...item, status: "running" as TaskStatus, plan, planFailures, updatedAt: new Date().toISOString() } : item) };
     await persist(workingState);
+    setLiveProgress(null); // 清掉解析阶段的计数，改由逐文件进度接管
 
     const total = plan.length + planFailures;
     const alreadyDone = plan.filter(planFileDone).length;
@@ -992,19 +1017,30 @@ function App() {
   const runTransferTask = async (task: Task, sourceFiles: RemoteItem[], targets: Task["targets"], queuedState: AppState) => {
     let plan: TaskPlanFile[] = [];
     let planFailures = 0;
+    // 解析目录可能要几分钟（大资源有成百上千个子目录）。这期间给出实时反馈：
+    // 任务进入 running 状态、live 面板显示"解析目录结构 + 已扫描目录/文件数"，
+    // 不再长时间停在"排队中 0%"让人以为卡死。
+    setActiveTaskIds((current) => current.includes(task.id) ? current : [...current, task.id]);
+    const planningState: AppState = { ...queuedState, tasks: queuedState.tasks.map((item) => item.id === task.id ? { ...item, status: "running" as TaskStatus, updatedAt: new Date().toISOString() } : item) };
+    await persist(planningState);
+    setLiveProgress({ taskId: task.id, planFileId: "", phase: "planning", filePercent: 0, uploadedBytes: 0, downloadedBytes: 0, totalBytes: 0, bytesPerSecond: 0, targetAccountId: "", indeterminate: true, planDirs: 0, planFiles: 0 });
     try {
       setNotice("正在解析目录结构...");
-      const prepared = await buildTransferPlan(sourceFiles, targets);
+      const prepared = await buildTransferPlan(sourceFiles, targets, (dirs, filesFound) => {
+        setLiveProgress((current) => current && current.taskId === task.id ? { ...current, planDirs: dirs, planFiles: filesFound } : current);
+      });
       plan = prepared.plan;
       planFailures = prepared.failures;
     } catch (error) {
       const message = error instanceof Error ? error.message : "转存计划解析失败";
       const finalTask: Task = { ...task, status: "failed", progress: 0, errorCount: 1, plan: [], planFailures: 0, updatedAt: new Date().toISOString() };
-      await persist({ ...queuedState, tasks: queuedState.tasks.map((item) => item.id === task.id ? finalTask : item) });
+      await persist({ ...planningState, tasks: planningState.tasks.map((item) => item.id === task.id ? finalTask : item) });
+      setActiveTaskIds((current) => current.filter((id) => id !== task.id));
+      setLiveProgress(null);
       setNotice(`转存失败：${message}`);
       return;
     }
-    await runTransferPlan(task, plan, queuedState, planFailures);
+    await runTransferPlan(task, plan, planningState, planFailures);
   };
 
   const continueInterruptedTask = async (task: Task) => {
@@ -1035,6 +1071,15 @@ function App() {
     const next = { ...state, tasks: state.tasks.map((item) => item.id === task.id ? { ...item, status: "canceled" as TaskStatus, updatedAt: new Date().toISOString() } : item) };
     await persist(next);
     setNotice("已放弃该任务，需要时可重新发起");
+  };
+
+  /** 彻底删除一条任务记录（失败/中断/已完成的都能删），不动已执行的云盘操作。 */
+  const removeTask = async (task: Task) => {
+    if (activeTaskIds.includes(task.id)) { setNotice("该任务仍在运行，请先暂停或等待完成"); return; }
+    if (!window.confirm(`删除任务记录“${task.title}”？已执行的云盘操作不会被撤销。`)) return;
+    const next = { ...state, tasks: state.tasks.filter((item) => item.id !== task.id) };
+    await persist(next);
+    setNotice("已删除该任务记录");
   };
 
   const startBatchShare = async () => {
@@ -1771,7 +1816,7 @@ function App() {
   const selectedCount = selected.length;
   const loginMeta = providerFor(providerId);
   const phaseText: Record<LiveProgress["phase"], string> = {
-    preparing: "准备中", hashing: "本机校验", uploading: "上传到目标网盘", committing: "云端提交中", downloading: "下载源文件",
+    planning: "解析目录结构", preparing: "准备中", hashing: "本机校验", uploading: "上传到目标网盘", committing: "云端提交中", downloading: "下载源文件",
   };
   /** 从任意入口打开登录弹窗：先把平台切过去，再打开弹窗，避免出现"弹窗里写的和外面不是一个平台"。 */
   const openLoginFor = (id: ProviderId) => {
@@ -2196,6 +2241,7 @@ function App() {
             onContinueTask={continueInterruptedTask}
             onDiscardTask={discardInterruptedTask}
             onPauseAll={pauseAllTasks}
+            onRemoveTask={removeTask}
           />
         )}
 
@@ -2231,15 +2277,24 @@ function App() {
           </div>
           {liveProgress ? (
             <div className="live-body">
-              <ProgressRing value={liveProgress.filePercent} tone="busy" size={110} stroke={9}>
-                <strong>{liveProgress.filePercent}%</strong>
+              <ProgressRing value={liveProgress.indeterminate ? Math.min(95, 8 + (liveProgress.planDirs || 0) * 3) : liveProgress.filePercent} tone="busy" size={110} stroke={9}>
+                <strong>{liveProgress.indeterminate ? (liveProgress.planDirs || 0) : `${liveProgress.filePercent}%`}</strong>
                 <small>{phaseText[liveProgress.phase]}</small>
               </ProgressRing>
               <div className="live-facts">
-                <div><span>速度</span><strong>{formatSpeed(liveProgress.bytesPerSecond)}</strong></div>
-                <div><span>已处理</span><strong>{formatBytes(liveProgress.uploadedBytes || liveProgress.downloadedBytes)}</strong></div>
-                <div><span>总大小</span><strong>{formatBytes(liveProgress.totalBytes)}</strong></div>
-                {liveProgress.partCount ? <div><span>分片</span><strong>{liveProgress.partIndex}/{liveProgress.partCount}</strong></div> : null}
+                {liveProgress.indeterminate ? (
+                  <>
+                    <div><span>已扫描目录</span><strong>{liveProgress.planDirs || 0}</strong></div>
+                    <div><span>已发现文件</span><strong>{liveProgress.planFiles || 0}</strong></div>
+                  </>
+                ) : (
+                  <>
+                    <div><span>速度</span><strong>{formatSpeed(liveProgress.bytesPerSecond)}</strong></div>
+                    <div><span>已处理</span><strong>{formatBytes(liveProgress.uploadedBytes || liveProgress.downloadedBytes)}</strong></div>
+                    <div><span>总大小</span><strong>{formatBytes(liveProgress.totalBytes)}</strong></div>
+                    {liveProgress.partCount ? <div><span>分片</span><strong>{liveProgress.partIndex}/{liveProgress.partCount}</strong></div> : null}
+                  </>
+                )}
               </div>
               <Button variant="secondary" compact icon={<Pause size={14} />} onClick={() => void pauseAllTasks()}>暂停全部</Button>
             </div>

@@ -502,8 +502,8 @@ export async function openProviderLogin(
       createdAt: Date.now(),
     };
     loginLog("login_qr_ready", { providerId, cookies: Object.keys(jar).sort(), hasPollData: Boolean(Object.keys(data).length) });
-    await window.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(await qrPage("阿里云盘", data.codeContent))}`);
-    void pushLoginQr(providerId, onQr, { selectors: ["img"] });
+    await window.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(await qrPage("阿里云盘", data.codeContent, onQr, providerId))}`);
+    // QR is delivered directly by qrPage; no need to screenshot it.
     if (onCaptured) startAutoCapture(providerId, onCaptured, onStatus);
     return;
   }
@@ -516,8 +516,8 @@ export async function openProviderLogin(
     const qrUrl = `https://su.quark.cn/4_eMHBJ?token=${encodeURIComponent(token)}&client_id=532&ssb=weblogin&uc_param_str=&uc_biz_str=${encodeURIComponent("S:custom|OPT:SAREA@0|OPT:IMMERSIVE@1|OPT:BACK_BTN_STYLE@0")}`;
     officialLogin = { providerId, jar, qrToken: token, requestId, createdAt: Date.now() };
     loginLog("login_qr_ready", { providerId, cookies: Object.keys(jar).sort() });
-    await window.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(await qrPage("夸克网盘", qrUrl))}`);
-    void pushLoginQr(providerId, onQr, { selectors: ["img"] });
+    await window.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(await qrPage("夸克网盘", qrUrl, onQr, providerId))}`);
+    // QR is delivered directly by qrPage; no need to screenshot it.
     if (onCaptured) startAutoCapture(providerId, onCaptured, onStatus);
     return;
   }
@@ -554,8 +554,13 @@ async function pushLoginQr(
   }
 }
 
-async function qrPage(providerName: string, value: string): Promise<string> {
+async function qrPage(providerName: string, value: string, onQr?: (qr: { providerId: ProviderId; image: string }) => void, providerId?: ProviderId): Promise<string> {
   const image = await QRCode.toDataURL(value, { width: 280, margin: 2 });
+  // Deliver the QR straight from the generator instead of relying on a
+  // timing-sensitive screenshot of the headless window (which often missed
+  // the first open). This is the data URL the page itself renders, so the
+  // main UI always shows a scannable code on the first click.
+  if (onQr && providerId) onQr({ providerId, image });
   return `<!doctype html><meta charset="utf-8"><title>${providerName}扫码登录</title><style>body{margin:0;background:#f7f8fb;color:#1d2635;font:16px system-ui,"Microsoft YaHei",sans-serif;display:grid;place-items:center;height:100vh}.card{background:#fff;border:1px solid #e6eaf1;border-radius:16px;padding:28px 32px;text-align:center;box-shadow:0 12px 36px #243b5a16}img{display:block;width:280px;height:280px;margin:18px auto}.muted{color:#7d8899;font-size:13px}strong{display:block;font-size:20px}</style><div class="card"><strong>${providerName}官方扫码登录</strong><img src="${image}"/><div>请使用手机 App 扫码并确认登录</div><div class="muted">扫码确认后将自动采集账号并读取文件列表，无需手动点击</div></div>`;
 }
 
@@ -815,7 +820,10 @@ async function listBaiduFilesDirect(session: StoredSession, parentId: string, ac
     num: "100",
     order: "name",
     desc: "0",
-    showempty: "0",
+    // 必须是 1：转存规划时 ensureTransferFolder 创建目标目录后靠列目录确认它
+    // 是否存在，而刚建的目录是空的。showempty=0 会藏掉空目录，导致永远确认
+    // 不到、被误判成"未确认创建目录"，整批子目录转存全部失败。
+    showempty: "1",
     web: "1",
     page: "1",
     recursion: "0",
@@ -3642,9 +3650,18 @@ export async function mutateProviderFile(
       code: result.code,
       responseKeys: result.responseKeys,
     });
-    if (result.status < 200 || result.status >= 300 || (typeof result.errno === "number" && result.errno !== 0) || result.success === false) {
+    // 百度 /api/create: errno -8 = 同名已存在（幂等，视为成功）；-7 = 名字含非法
+    // 字符（如 emoji，目录根本没建成）。渲染层已在目标端清洗过名字，这里兜底。
+    const mkdirAlreadyExists = operation === "mkdir"
+      && result.status >= 200 && result.status < 300
+      && result.errno === -8;
+    if (!mkdirAlreadyExists && (result.status < 200 || result.status >= 300 || (typeof result.errno === "number" && result.errno !== 0) || result.success === false)) {
       const operationName = operation === "delete" ? "删除" : operation === "mkdir" ? "新建文件夹" : operation === "rename" ? "重命名" : "复制";
-      throw new Error(`百度网盘${operationName}失败：${result.errmsg || `HTTP ${result.status}`}`);
+      // errmsg 常为空（百度只回 errno），带上 errno 才不会得到一句毫无信息量的 "HTTP 200"。
+      const detail = result.errno === -7
+        ? "目录名含百度不允许的字符（如 emoji）"
+        : (result.errmsg || (typeof result.errno === "number" ? `errno ${result.errno}` : `HTTP ${result.status}`));
+      throw new Error(`百度网盘${operationName}失败：${detail}`);
     }
     return;
   }
